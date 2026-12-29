@@ -73,3 +73,20 @@ def test_publish_text_only(monkeypatch):
     b = _bridge(monkeypatch)
     asyncio.run(b._publish(Post("К", None, "привет")))
     assert b.max.sent == [(42, "привет", None)]
+
+def test_outbox_survives_restart_and_marks_only_after_success(tmp_path):
+    s = Seen(str(tmp_path))
+    payload = {"text": "hello", "media": []}
+    assert s.enqueue(100, 200, payload)
+    assert not s.enqueue(100, 200, payload)
+
+    restored = Seen(str(tmp_path))
+    rows = restored.pending()
+    assert len(rows) == 1
+    assert rows[0]["payload"] == payload
+    assert rows[0]["attempts"] == 0
+
+    assert restored.record_failure(100, 200, "temporary") == 1
+    restored.mark_sent(100, 200)
+    assert restored.pending() == []
+    assert not restored.enqueue(100, 200, payload)
