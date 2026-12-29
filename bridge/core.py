@@ -117,7 +117,7 @@ class Bridge:
     @staticmethod
     def _attach(item: MediaItem):
         cls = {"photo": Photo, "video": Video}.get(item.kind, File)
-        return cls(item.data, name=item.name)
+        return cls(raw=item.data, name=item.name)
 
     async def _publish(self, post: Post) -> None:
         chat_id = self.cfg.max_chat_id
