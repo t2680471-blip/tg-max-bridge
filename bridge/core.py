@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import os
 
@@ -16,8 +17,32 @@ from .transform import MediaItem, Post, build_text, chunks, should_skip, split_t
 
 log = logging.getLogger("bridge")
 
-MAX_ATTACHMENTS = 10  # сколько медиа в одном сообщении MAX
-SEND_DELAY = 1.0      # пауза между сообщениями (антиспам)
+MAX_ATTACHMENTS = 10
+SEND_DELAY = 1.0
+
+
+def _encode_post(post: Post) -> dict:
+    return {
+        "source_title": post.source_title,
+        "source_link": post.source_link,
+        "text": post.text,
+        "media": [
+            {"kind": item.kind, "name": item.name, "data": base64.b64encode(item.data).decode("ascii")}
+            for item in post.media
+        ],
+    }
+
+
+def _decode_post(payload: dict) -> Post:
+    return Post(
+        source_title=payload["source_title"],
+        source_link=payload.get("source_link"),
+        text=payload.get("text", ""),
+        media=[
+            MediaItem(item["kind"], base64.b64decode(item["data"]), item["name"])
+            for item in payload.get("media", [])
+        ],
+    )
 
 
 class Bridge:
@@ -32,7 +57,7 @@ class Bridge:
             extra_config=ExtraConfig(proxy=cfg.proxy) if cfg.proxy else None,
         )
         self.seen = Seen(cfg.data_dir)
-        self.queue: asyncio.Queue[Post] = asyncio.Queue()
+        self.queue: asyncio.Queue[tuple[int, int, Post]] = asyncio.Queue()
         self.max_ready = asyncio.Event()
 
     # ---------------- Telegram ----------------
@@ -49,15 +74,13 @@ class Bridge:
         elif m.document:
             kind, name = "file", (m.file.name or f"{m.id}{m.file.ext or ''}")
         else:
-            return None  # опросы, геолокации, веб-превью и т.п.
+            return None
         data = await m.download_media(file=bytes)
         return MediaItem(kind, data, name) if data else None
 
-    async def _make_post(self, messages: list[TgMessage]) -> Post | None:
+    async def _make_post(self, messages: list[TgMessage]) -> tuple[int, int, Post] | None:
         first = messages[0]
         chat = await first.get_chat()
-        if not self.seen.check_and_add(first.chat_id, first.id):
-            return None
         text = next((m.message for m in messages if m.message), "")
         if should_skip(text, self.cfg.skip_words):
             log.info("Пост %s/%s пропущен фильтром", first.chat_id, first.id)
@@ -65,24 +88,30 @@ class Bridge:
         media = [x for x in [await self._media(m) for m in messages] if x]
         username = getattr(chat, "username", None)
         link = f"https://t.me/{username}/{first.id}" if username else None
-        return Post(getattr(chat, "title", "Telegram"), link, text, media)
+        post = Post(getattr(chat, "title", "Telegram"), link, text, media)
+
+        # Сохраняем содержимое до помещения в оперативную очередь.
+        # Так пост переживёт перезапуск процесса или временную недоступность MAX.
+        if not self.seen.enqueue(first.chat_id, first.id, _encode_post(post)):
+            return None
+        return first.chat_id, first.id, post
 
     def _register_handlers(self) -> None:
         sources = self.cfg.sources
 
         @self.tg.on(events.NewMessage(chats=sources))
         async def on_message(event: events.NewMessage.Event) -> None:
-            if event.message.grouped_id:  # альбомы обрабатывает on_album
+            if event.message.grouped_id:
                 return
-            post = await self._make_post([event.message])
-            if post:
-                await self.queue.put(post)
+            item = await self._make_post([event.message])
+            if item:
+                await self.queue.put(item)
 
         @self.tg.on(events.Album(chats=sources))
         async def on_album(event: events.Album.Event) -> None:
-            post = await self._make_post(list(event.messages))
-            if post:
-                await self.queue.put(post)
+            item = await self._make_post(list(event.messages))
+            if item:
+                await self.queue.put(item)
 
     # ---------------- MAX ----------------
     @staticmethod
@@ -94,7 +123,6 @@ class Bridge:
         chat_id = self.cfg.max_chat_id
         text_parts = split_text(build_text(post, self.cfg.signature))
         groups = chunks(post.media, MAX_ATTACHMENTS)
-        # Первое сообщение: первая пачка медиа + начало текста
         for i, group in enumerate(groups):
             caption = text_parts.pop(0) if (i == 0 and text_parts) else None
             if not group and not caption:
@@ -107,16 +135,31 @@ class Bridge:
 
     async def _worker(self) -> None:
         await self.max_ready.wait()
+
+        # Восстановить outbox после рестарта.
+        for row in self.seen.pending():
+            await self.queue.put((row["chat_id"], row["msg_id"], _decode_post(row["payload"])))
+        log.info("В очереди на отправку: %s", self.queue.qsize())
+
         while True:
-            post = await self.queue.get()
-            for attempt in range(1, 4):
-                try:
-                    await self._publish(post)
-                    log.info("✅ Переслано: %s", post.source_link or post.source_title)
-                    break
-                except Exception:  # noqa: BLE001
-                    log.exception("Ошибка отправки в MAX (попытка %s/3)", attempt)
-                    await asyncio.sleep(5 * attempt)
+            chat_id, msg_id, post = await self.queue.get()
+            try:
+                attempt = 0
+                while True:
+                    try:
+                        await self._publish(post)
+                        self.seen.mark_sent(chat_id, msg_id)
+                        log.info("✅ Переслано: %s", post.source_link or post.source_title)
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        attempt = self.seen.record_failure(chat_id, msg_id, repr(exc))
+                        delay = min(5 * (2 ** min(attempt - 1, 6)), 300)
+                        log.exception("Ошибка отправки в MAX; повтор через %s сек. (попытка %s)", delay, attempt)
+                        await asyncio.sleep(delay)
+            finally:
+                self.queue.task_done()
 
     # ---------------- запуск ----------------
     async def run(self) -> None:
